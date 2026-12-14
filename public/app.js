@@ -136,7 +136,11 @@ for(const event of ['dragenter','dragover'])$('drop').addEventListener(event,e=>
 $('start').onclick=start;$('retry').onclick=()=>{for(const item of queue)if((item.state==='failed'||(item.state==='parsefailed'&&item.parse?.complete===false))&&!item.invalid)setItem(item,'queued',0,'Menunggu retry');start();};
 $('resync').onclick=async()=>{if(running)return;const items=queue.filter(x=>x.result?.attempt&&x.parse?.complete!==false);if(!items.length)return;const button=$('resync');button.disabled=true;const label=button.textContent;let ok=0;for(const item of items){button.textContent=`Sinkron ${queue.indexOf(item)+1}/${items.length}…`;if(await resyncItem(item))ok++;}button.textContent=label;await refreshDbHealth();$('status').textContent=ok===items.length?`Sinkron MySQL selesai untuk ${ok} file.`:`Sinkron MySQL: ${ok} dari ${items.length} file berhasil.`;updateSummary();};
 $('clear').onclick=()=>{if(running)return;queue.length=0;resultPage=1;syncResultFiles();loadResults();$('parseBar').style.width='0%';$('parseBar').className='progress-bar bg-success';$('parseBar').parentElement.setAttribute('aria-valuenow',0);$('parseText').textContent='0%';$('parseDetail').textContent='Menunggu upload file.';for(const e of $('stages').children)e.classList.remove('active','done','stage-error');$('rows').innerHTML='<tr><td colspan="5" class="text-center text-secondary py-4">Belum ada file.</td></tr>';updateSummary();};$('refresh').onclick=refreshLog;
-refreshLog();setInterval(refreshLog,5000);setInterval(refreshDbHealth,5000);
+refreshLog();setInterval(refreshLog,5000);
+// MySQL health is cached server-side (10 s), so polling every 20 s keeps the UI fresh
+// without opening one database connection per dashboard tab per 5 seconds.
+setInterval(refreshDbHealth,20000);
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')refreshDbHealth();});
 
 function dbNoteText(db){
   if(!db) return '';

@@ -1,4 +1,4 @@
-# Runtime data and local credentials (keep the folder, not the files)
+storage/db-status.json
 storage/config/db.php
 storage/uploads/*
 !storage/uploads/.gitkeep
