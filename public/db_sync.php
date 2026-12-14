@@ -230,6 +230,23 @@ function dbEnsureBase(mysqli $db, array $cfg): void {
     ) ENGINE=InnoDB DEFAULT CHARSET=' . $cfg['charset'] . ' COLLATE=' . dbCollation($cfg['charset']));
 }
 
+/**
+ * Tables the sync manages for a given prefix. Used when the file has no successful rows
+ * (or was deleted server-side) but old data tables still exist and must be aligned too.
+ * @return string[]
+ */
+function dbExistingDataTables(mysqli $db, array $cfg): array {
+    $sql = 'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ' . dbSqlValue($db, $cfg['database'])
+        . ' AND TABLE_NAME LIKE ' . dbSqlValue($db, $cfg['table_prefix'] . 'data\_%');
+    $tables = [];
+    foreach (dbFetchAll(dbQuery($db, $sql)) as $row) {
+        // The underscore is escaped for LIKE, so strip it back off to get the real name.
+        $name = str_replace('\_', '_', (string)$row['TABLE_NAME']);
+        if ($name !== '' && stripos($name, $cfg['table_prefix'] . 'data_') === 0) $tables[] = $name;
+    }
+    return $tables;
+}
+
 // Columns owned by the sync itself; never dropped when the headers change.
 function dbReservedColumns(): array {
     return ['id', 'load_id', 'row_no', 'created_at'];
@@ -608,6 +625,12 @@ function dbSync(string $dir, array $meta, bool $force = false): array {
         foreach ($sheets as $sheet) {
             dbEnsureDataTable($db, $cfg, $sheet['table'], $sheet['columns'], $sheet['types'] ?? []);
         }
+        // A sheet that no longer has any row still owns its table: align it with the current
+        // headers (or clear the data columns) instead of leaving an outdated structure behind.
+        $known = array_column($sheets, 'table');
+        foreach (array_diff(dbExistingDataTables($db, $cfg), $known) as $orphan) {
+            dbEnsureDataTable($db, $cfg, $orphan, [], []);
+        }
 
         $db->begin_transaction();
         $loadId = dbUpsertLoad($db, $cfg, $meta, $sheets);
@@ -688,8 +711,17 @@ function dbStatus(): array {
 function dbStatusHint(Throwable $e, ?mysqli $db = null): string {
     $errno = (int)$e->getCode();
     if ($db instanceof mysqli && (int)$db->errno > 0) $errno = (int)$db->errno;
-    if (in_array($errno, [1044, 1045, 1049], true)) {
-        return 'Username/password atau nama database salah. Cek storage/config/db.php, lalu jalankan: php setup-db.php';
+    if (in_array($errno, [1044, 1045], true)) {
+        return 'Username/password atau hak akses database salah. Cek storage/config/db.php, lalu jalankan: php setup-db.php';
+    }
+    if ($errno === 1049) {
+        return 'Database `' . dbConfig()['database'] . '` belum ada. Jalankan: php setup-db.php (atau buat database di phpMyAdmin).';
+    }
+    if ($errno === 1046) {
+        return 'Database belum dipilih pada koneksi. Pastikan `database` pada storage/config/db.php benar, lalu muat ulang halaman.';
+    }
+    if ($errno === 1146) {
+        return 'Tabel belum dibuat. Jalankan: php setup-db.php, atau biarkan upload pertama yang membuatnya.';
     }
     if (in_array($errno, [2002, 2003], true) || $errno === 0) {
         return 'MySQL tidak dapat dihubungi. Nyalakan MySQL dari XAMPP lalu cek host/port pada storage/config/db.php.';
@@ -732,8 +764,23 @@ function dbStatusProbe(array $cfg): array {
     }
     $db = null;
     try {
-        $db = dbConnect($cfg);
+        try {
+            $db = dbConnect($cfg, true);
+        } catch (mysqli_sql_exception $e) {
+            // 1049 = unknown database: the server is up, only the schema is missing.
+            if ((int)$e->getCode() !== 1049) throw $e;
+            $status['connected'] = true;
+            $status['message'] = 'MySQL tersambung, tetapi database `' . $cfg['database'] . '` belum ada.';
+            $status['hint'] = 'Jalankan: php setup-db.php (atau buat database tersebut di phpMyAdmin).';
+            return $status;
+        }
         $status['connected'] = true;
+        // Safety net: an explicit USE keeps the table reads below independent of connect flags.
+        if (!@$db->select_db($cfg['database'])) {
+            $status['message'] = 'MySQL tersambung, tetapi database `' . $cfg['database'] . '` tidak dapat dipilih.';
+            $status['hint'] = 'Cek nama database dan hak akses user pada storage/config/db.php, lalu jalankan: php setup-db.php';
+            return $status;
+        }
         $loads = dbLoadsTable($cfg);
         if (!dbTableExists($db, $cfg['database'], $loads)) {
             $status['message'] = 'MySQL tersambung, tetapi tabel belum dibuat.';

@@ -6,7 +6,7 @@ Setiap kali parsing XLSX/CSV selesai, row **sukses** disinkronkan ke database My
 1. Buka XAMPP Control Panel, **Start** Apache dan **MySQL**.
 2. Pastikan ekstensi `mysqli` aktif di `php.ini` (default XAMPP sudah aktif). Jika memakai server bawaan PHP: `php -m | findstr mysqli`.
 3. (Opsional) Salin `db.example.php` menjadi `storage/config/db.php` lalu sesuaikan host/port/user/password/database. File ini di-ignore Git agar kredensial tidak ikut ter-commit.
-4. Uji koneksi dan siapkan tabel: `php setup-db.php` (XAMPP Windows: `C:\xampp\php\php.exe setup-db.php`). Database dan tabel dibuat otomatis jika belum ada.
+4. Uji koneksi dan siapkan tabel: `php setup-db.php` (XAMPP Windows: `C:\xampp\php\php.exe setup-db.php`). Skrip ini menyambung ke server tanpa database dulu, menjalankan `CREATE DATABASE IF NOT EXISTS` (bila `create_database = true`), baru memilih database dan membuat tabel. Jadi database yang belum ada tetap bisa disiapkan dari sini.
 
 ## 2. Skema yang dibuat otomatis
 - `su_loads` — satu baris per upload/attempt: upload ID, attempt, nama file, ukuran, status parsing, jumlah row, dan daftar tabel data.

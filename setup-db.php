@@ -20,8 +20,22 @@ if (!extension_loaded('mysqli')) {
     exit(1);
 }
 
+$db = null;
 try {
+    // 1) Connect to the server only, so a missing database can still be created below.
     $db = dbConnect($cfg);
+    echo 'Koneksi     : OK (' . $db->server_info . ')' . PHP_EOL;
+    // 2) Create the database when allowed and it does not exist yet.
+    if ($cfg['create_database']) {
+        dbQuery($db, 'CREATE DATABASE IF NOT EXISTS ' . dbQuote($cfg['database'])
+            . ' CHARACTER SET ' . $cfg['charset'] . ' COLLATE ' . dbCollation($cfg['charset']));
+    }
+    // 3) Select it, then create/verify the tables.
+    if (!$db->select_db($cfg['database'])) {
+        fwrite($stderr, 'Gagal: database `' . $cfg['database'] . '` tidak dapat dipilih. Set create_database = true atau buat database tersebut di phpMyAdmin.' . PHP_EOL);
+        exit(1);
+    }
+    echo 'Database    : `' . $cfg['database'] . '` dipilih' . PHP_EOL;
     dbEnsureBase($db, $cfg);
     $loads = dbLoadsTable($cfg);
     $count = (int)(dbFetchAll(dbQuery($db, 'SELECT COUNT(*) AS c FROM ' . dbQuote($loads)))[0]['c'] ?? 0);
@@ -31,6 +45,6 @@ try {
     exit(0);
 } catch (Throwable $e) {
     fwrite($stderr, 'Gagal: ' . dbSafeError($e) . PHP_EOL);
-    fwrite($stderr, 'Periksa: MySQL sudah Start di XAMPP, host/port/user/password di storage/config/db.php, dan ekstensi mysqli.' . PHP_EOL);
+    fwrite($stderr, 'Petunjuk: ' . dbStatusHint($e, $db) . PHP_EOL);
     exit(1);
 }
