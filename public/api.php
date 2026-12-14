@@ -36,8 +36,12 @@ function tailLog(string $path, int $limit): string {
 foreach ([$uploads,$logs] as $dir) if (!is_dir($dir) && !@mkdir($dir,0750,true) && !is_dir($dir)) respond(500,['ok'=>false,'message'=>'Storage tidak tersedia.']);
 $action = $_GET['action'] ?? ''; $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 if ($action === 'health' && $method === 'GET') respond(200,['ok'=>true,'excel'=>excelStatus(),'db'=>dbStatus()]);
-if ($action === 'db-status' && $method === 'GET') respond(200,['ok'=>true,'db'=>dbStatus()]);
+if ($action === 'db-status' && $method === 'GET') {
+    if (($blocked = dbRequestGuard(false)) !== '') respond(403,['ok'=>false,'message'=>$blocked]);
+    respond(200,['ok'=>true,'db'=>dbStatus()]);
+}
 if ($action === 'db-sync' && $method === 'POST') {
+    if (($blocked = dbRequestGuard(true)) !== '') respond(403,['ok'=>false,'message'=>$blocked]);
     $raw = file_get_contents('php://input',false,null,0,512); $data = json_decode($raw ?: '',true);
     if (!is_array($data) || !is_string($data['id'] ?? null) || !validId($data['id'])) respond(400,['ok'=>false,'message'=>'Upload ID tidak valid.']);
     $attempt = $data['attempt'] ?? null;

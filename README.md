@@ -25,14 +25,17 @@ Sinkronisasi idempoten: mengulang upload/sinkron dengan `upload_id` + `attempt` 
 - Tombol **Sinkron ulang ke MySQL** mengirim ulang hasil parsing file pada sesi halaman (berguna setelah MySQL baru dinyalakan atau koneksi sebelumnya gagal).
 
 ## 4. Konfigurasi lewat environment (opsional)
-`UPLOAD_DB_ENABLED`, `UPLOAD_DB_HOST`, `UPLOAD_DB_PORT`, `UPLOAD_DB_DATABASE`, `UPLOAD_DB_USERNAME`, `UPLOAD_DB_PASSWORD`, `UPLOAD_DB_CHARSET`, `UPLOAD_DB_TABLE_PREFIX`, `UPLOAD_DB_CREATE_DATABASE`, `UPLOAD_DB_TIMEOUT`, `UPLOAD_DB_COLUMN_LIMIT`. Environment menimpa `storage/config/db.php`.
+`UPLOAD_DB_ENABLED`, `UPLOAD_DB_HOST`, `UPLOAD_DB_PORT`, `UPLOAD_DB_DATABASE`, `UPLOAD_DB_USERNAME`, `UPLOAD_DB_PASSWORD`, `UPLOAD_DB_CHARSET`, `UPLOAD_DB_TABLE_PREFIX`, `UPLOAD_DB_CREATE_DATABASE`, `UPLOAD_DB_TIMEOUT`, `UPLOAD_DB_READ_TIMEOUT`, `UPLOAD_DB_COLUMN_LIMIT`, `UPLOAD_DB_COLUMN_TYPES`, `UPLOAD_DB_DROP_STALE`, `UPLOAD_DB_STATUS_CACHE`, `UPLOAD_DB_SYNC_TOKEN`. Environment menimpa `storage/config/db.php`.
 
 ## 5. Catatan
 - Endpoint baru: `GET api.php?action=db-status`, `POST api.php?action=db-sync` (`{id, attempt}`). Endpoint lama tidak berubah.
 - Row gagal validasi tidak masuk tabel data; detailnya tetap di `storage/results/.../failed.jsonl` dan tampilan Gagal.
 - Batas kolom per tabel data default 200 (`column_limit`); kolom selebihnya diabaikan. Query insert dibatasi ±512 KB per statement agar aman untuk `max_allowed_packet` default.
-- Angka dan tanggal disimpan sebagai teks asli dari file agar tidak ada perubahan format; lakukan cast di SQL bila perlu (`CAST(harga AS DECIMAL(15,2))`).
-- Sebelum production, tetap wajib menambahkan autentikasi/otorisasi (termasuk endpoint `db-status`/`db-sync`), HTTPS, dan user MySQL khusus aplikasi (jangan `root` tanpa password).
+- Angka dan tanggal disimpan sebagai teks asli dari file agar tidak ada perubahan format. Bila ingin kolom bertipe, set `'column_types' => 'auto'`: tipe dipilih dari **seluruh isi file** (bukan sampel) dan hanya dipakai bila semua nilai bisa dikonversi tanpa berubah arti — `BIGINT`, `DECIMAL(20,4)`, `DATETIME`, sisanya tetap `LONGTEXT`. Notasi angka yang campuran (mis. `14.000` dan `14.5` dalam satu kolom) sengaja dibiarkan teks.
+- Bila header file berubah, kolom lama yang tidak ada lagi di file dihapus saat sinkronisasi (`drop_stale_columns`, default `true`) supaya tabel selalu mengikuti struktur file terakhir. Set `false` jika data historis kolom lama masih ingin disimpan.
+- Status MySQL di dashboard di-cache `status_cache` detik (default 10) agar polling tidak membuka koneksi baru terus-menerus; dashboard memuat status tiap 20 detik dan saat tab kembali aktif.
+- Pengamanan endpoint DB: bila `sync_token` diisi (atau `UPLOAD_DB_SYNC_TOKEN`), `db-sync` dan `db-status` hanya mau melayani permintaan yang membawa token itu (`?token=...` atau header `X-Upload-Token`). Tanpa token, `POST db-sync` tetap menolak form lintas situs (content-type form/plain) dan origin yang bukan host aplikasi. Ini pelindung dasar, bukan pengganti login.
+- Sebelum production, tetap wajib menambahkan autentikasi/otorisasi penuh, HTTPS, dan user MySQL khusus aplikasi (jangan `root` tanpa password).
 
 ---
 

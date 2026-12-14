@@ -20,7 +20,17 @@ function dbConfig(): array {
         'table_prefix' => 'su_',
         'create_database' => true,
         'timeout' => 3,
+        'read_timeout' => 15,
         'column_limit' => 200,
+        // 'text' = every data column LONGTEXT (default). 'auto' = pick
+        // TEXT / DECIMAL / BIGINT / DOUBLE / DATETIME from header + sample values.
+        'column_types' => 'text',
+        // Seconds the dashboard caches a dbStatus() probe (avoids a connection per poll).
+        'status_cache' => 10,
+        // Drop data columns that disappeared from the sheet headers (structure follows the file).
+        'drop_stale_columns' => true,
+        // Shared secret for POST db-sync. Empty = only same-origin requests are accepted.
+        'sync_token' => '',
     ];
     // Optional file: storage/config/db.php (copy from db.example.php). Never commit real credentials.
     $file = dirname(__DIR__) . '/storage/config/db.php';
@@ -50,6 +60,11 @@ function dbConfig(): array {
     }
     if (($value = $env('UPLOAD_DB_PORT')) !== null) $config['port'] = (int)$value;
     if (($value = $env('UPLOAD_DB_TIMEOUT')) !== null) $config['timeout'] = (int)$value;
+    if (($value = $env('UPLOAD_DB_READ_TIMEOUT')) !== null) $config['read_timeout'] = (int)$value;
+    if (($value = $env('UPLOAD_DB_COLUMN_TYPES')) !== null) $config['column_types'] = (string)$value;
+    if (($value = $env('UPLOAD_DB_STATUS_CACHE')) !== null) $config['status_cache'] = (int)$value;
+    if (($value = $env('UPLOAD_DB_DROP_STALE')) !== null) $config['drop_stale_columns'] = !in_array(strtolower($value), ['0', 'false', 'off', 'no'], true);
+    if (($value = $env('UPLOAD_DB_SYNC_TOKEN')) !== null) $config['sync_token'] = $value;
     if (($value = $env('UPLOAD_DB_COLUMN_LIMIT')) !== null) $config['column_limit'] = (int)$value;
     if (($value = $env('UPLOAD_DB_ENABLED')) !== null) $config['enabled'] = filter_var($value, FILTER_VALIDATE_BOOLEAN);
     if (($value = $env('UPLOAD_DB_CREATE_DATABASE')) !== null) $config['create_database'] = filter_var($value, FILTER_VALIDATE_BOOLEAN);
@@ -63,7 +78,12 @@ function dbConfig(): array {
     $config['table_prefix'] = is_string($config['table_prefix']) && preg_match('/^[A-Za-z0-9_]{0,20}$/D', $config['table_prefix']) === 1 ? $config['table_prefix'] : 'su_';
     $config['port'] = max(1, min(65535, (int)$config['port']));
     $config['timeout'] = max(1, min(30, (int)$config['timeout']));
+    $config['read_timeout'] = max(1, min(300, (int)$config['read_timeout']));
     $config['column_limit'] = max(1, min(900, (int)$config['column_limit']));
+    $config['column_types'] = in_array($config['column_types'], ['text', 'auto'], true) ? $config['column_types'] : 'text';
+    $config['status_cache'] = max(0, min(120, (int)$config['status_cache']));
+    $config['drop_stale_columns'] = (bool)$config['drop_stale_columns'];
+    $config['sync_token'] = is_string($config['sync_token']) ? $config['sync_token'] : '';
     return $config;
 }
 
@@ -96,6 +116,39 @@ function dbIdentifier(string $raw, int $max = 48): string {
     return $name !== '' ? $name : 'sheet';
 }
 
+/**
+ * Guard for the two DB endpoints. When sync_token is set, the caller must present it
+ * (?token= or X-Upload-Token). Without a token, a browser POST is accepted only when it
+ * is same-origin and not a simple cross-site form post.
+ * @return string Empty string when allowed, otherwise the reason to reject with 403.
+ */
+function dbRequestGuard(bool $write = false): string {
+    $cfg = dbConfig();
+    if ($cfg['sync_token'] !== '') {
+        $sent = $_SERVER['HTTP_X_UPLOAD_TOKEN'] ?? ($_GET['token'] ?? ($_POST['token'] ?? ''));
+        if (!is_string($sent) || !hash_equals($cfg['sync_token'], $sent)) {
+            return 'Token sinkronisasi tidak valid.';
+        }
+        return '';
+    }
+    if (!$write) return '';
+    // A cross-site HTML form can only send those three content types (simple requests).
+    $type = strtolower((string)($_SERVER['CONTENT_TYPE'] ?? ''));
+    if (preg_match('#^application/(x-www-form-urlencoded|text/plain|multipart/form-data)#', $type) === 1) {
+        return 'Permintaan lintas situs ditolak.';
+    }
+    $origin = (string)($_SERVER['HTTP_ORIGIN'] ?? '');
+    if ($origin !== '') {
+        $host = (string)($_SERVER['HTTP_HOST'] ?? '');
+        $originHost = (string)parse_url($origin, PHP_URL_HOST);
+        $originPort = parse_url($origin, PHP_URL_PORT);
+        $hostName = preg_replace('/:\d+$/', '', $host);
+        if ($originHost === '' || strcasecmp($originHost, $hostName) !== 0) return 'Asal permintaan tidak dikenal.';
+        if ($originPort !== null && !str_contains($host, ':' . $originPort)) return 'Port asal permintaan berbeda.';
+    }
+    return '';
+}
+
 function dbLoadsTable(array $cfg): string { return $cfg['table_prefix'] . 'loads'; }
 function dbDataTable(array $cfg, string $sheet): string { return $cfg['table_prefix'] . 'data_' . dbIdentifier($sheet, 40); }
 
@@ -112,6 +165,8 @@ function dbConnect(array $cfg, bool $withDatabase = false): mysqli {
     mysqli_report(MYSQLI_REPORT_ERROR | MYSQLI_REPORT_STRICT);
     $mysqli = mysqli_init();
     $mysqli->options(MYSQLI_OPT_CONNECT_TIMEOUT, $cfg['timeout']);
+    // A stuck query must not hold the upload request open.
+    if (defined('MYSQLI_OPT_READ_TIMEOUT')) $mysqli->options(MYSQLI_OPT_READ_TIMEOUT, $cfg['read_timeout']);
     $mysqli->real_connect($cfg['host'], $cfg['username'], $cfg['password'], $withDatabase ? $cfg['database'] : '', $cfg['port']);
     $mysqli->set_charset($cfg['charset']);
     return $mysqli;
@@ -175,7 +230,17 @@ function dbEnsureBase(mysqli $db, array $cfg): void {
     ) ENGINE=InnoDB DEFAULT CHARSET=' . $cfg['charset'] . ' COLLATE=' . dbCollation($cfg['charset']));
 }
 
-function dbEnsureDataTable(mysqli $db, array $cfg, string $table, array $columns): void {
+// Columns owned by the sync itself; never dropped when the headers change.
+function dbReservedColumns(): array {
+    return ['id', 'load_id', 'row_no', 'created_at'];
+}
+
+/**
+ * Create (or align) the data table for one sheet. Columns that are no longer part
+ * of the file headers are dropped so a sheet keeps matching its current structure.
+ * @return array{added:string[], dropped:string[]}
+ */
+function dbEnsureDataTable(mysqli $db, array $cfg, string $table, array $columns, array $types = []): array {
     $existing = dbTableColumns($db, $cfg['database'], $table);
     if (!$existing) {
         $defs = [
@@ -183,19 +248,29 @@ function dbEnsureDataTable(mysqli $db, array $cfg, string $table, array $columns
             '`load_id` BIGINT UNSIGNED NOT NULL',
             '`row_no` INT UNSIGNED NOT NULL',
         ];
-        foreach ($columns as $column) $defs[] = dbQuote($column) . ' LONGTEXT NULL';
+        foreach ($columns as $column) $defs[] = dbQuote($column) . ' ' . dbColumnDefinition($types[$column] ?? 'text');
         $defs[] = '`created_at` DATETIME NOT NULL';
         $defs[] = 'PRIMARY KEY (`id`)';
         $defs[] = 'KEY `idx_load` (`load_id`)';
         dbQuery($db, 'CREATE TABLE IF NOT EXISTS ' . dbQuote($table) . ' (' . implode(', ', $defs) . ')'
             . ' ENGINE=InnoDB DEFAULT CHARSET=' . $cfg['charset'] . ' COLLATE=' . dbCollation($cfg['charset']));
-        return;
+        return ['added' => [], 'dropped' => []];
     }
     $missing = array_values(array_diff($columns, array_keys($existing)));
     if ($missing) {
-        $adds = array_map(static fn(string $column): string => 'ADD COLUMN ' . dbQuote($column) . ' LONGTEXT NULL', $missing);
+        $adds = array_map(static fn(string $column): string => 'ADD COLUMN ' . dbQuote($column) . ' ' . dbColumnDefinition($types[$column] ?? 'text'), $missing);
         dbQuery($db, 'ALTER TABLE ' . dbQuote($table) . ' ' . implode(', ', $adds));
     }
+    // Header change cleanup: keep the reserved columns plus whatever the file has now.
+    $stale = array_values(array_diff(array_keys($existing), $columns, dbReservedColumns()));
+    if ($stale && $cfg['drop_stale_columns']) {
+        $drops = array_map(static fn(string $column): string => 'DROP COLUMN ' . dbQuote($column), $stale);
+        dbQuery($db, 'ALTER TABLE ' . dbQuote($table) . ' ' . implode(', ', $drops));
+        dbLog('INFO', 'DB_COLUMNS_DROPPED', (string)$cfg['database'], $table, 0, implode(', ', $stale));
+    } elseif ($stale) {
+        dbLog('INFO', 'DB_COLUMNS_STALE', (string)$cfg['database'], $table, 0, implode(', ', $stale));
+    }
+    return ['added' => $missing, 'dropped' => $stale && $cfg['drop_stale_columns'] ? $stale : []];
 }
 
 // Map original headers to safe, unique column names (position based).
@@ -222,6 +297,125 @@ function dbColumnMap(array $headers, array $cfg): array {
     return ['map' => $map, 'columns' => $columns];
 }
 
+// ---- Optional typed columns (column_types = auto) ---------------------------------
+// Values are classified from the whole file, never from a sample: a numeric/datetime
+// column is only used when EVERY value converts losslessly. Otherwise it stays LONGTEXT.
+
+// Which numeric notation a single cell uses. The column-level style is decided from these.
+function dbNumberStyle(string $text): string {
+    $text = trim($text);
+    if (preg_match('/^-?\d+$/', $text) === 1) return 'int';
+    if (preg_match('/^-?\d{1,3}(\.\d{3})+,(\d{1,2})$/', $text) === 1) return 'id';   // 1.234.567,89
+    if (preg_match('/^-?\d{1,3}(,\d{3})+\.(\d{1,2})$/', $text) === 1) return 'en';   // 1,234,567.89
+    if (preg_match('/^-?\d{1,3}(\.\d{3})+$/', $text) === 1) return 'dot3';            // 14.000
+    if (preg_match('/^-?\d{1,3}(,\d{3})+$/', $text) === 1) return 'comma3';            // 14,000
+    if (preg_match('/^-?\d+,\d{1,2}$/', $text) === 1) return 'id';                     // 14,50
+    if (preg_match('/^-?\d+\.\d+$/', $text) === 1) return 'plain';                    // 14.5
+    return 'text';
+}
+
+// Convert a cell to a canonical number, using the notation decided for the whole column.
+function dbNumeric(?string $text, string $style = 'plain'): ?string {
+    $text = trim((string)$text);
+    if ($text === '') return null;
+    $styleOf = dbNumberStyle($text);
+    if ($styleOf === 'text') return null;
+    if (in_array($styleOf, ['dot3', 'comma3'], true)) {
+        // 14.000 only means 14000 when the whole column is written that way (or as 1.234,56).
+        $ok = $styleOf === 'dot3' ? in_array($style, ['dot3', 'id'], true) : in_array($style, ['comma3', 'en'], true);
+        return $ok ? str_replace(['.', ','], '', $text) : null;
+    }
+    if ($styleOf === 'id') {
+        if ($style !== 'id' && $style !== 'dot3') return null;
+        return rtrim(rtrim(str_replace(['.', ','], ['', '.'], $text), '0'), '.') ?: '0';
+    }
+    if ($styleOf === 'en') {
+        if ($style !== 'en') return null;
+        return rtrim(rtrim(str_replace(',', '', $text), '0'), '.') ?: '0';
+    }
+    if ($styleOf === 'int') return $text;
+    // plain decimal
+    if (in_array($style, ['dot3', 'id'], true)) return null; // 14.000 in an id column is money, not 14.0
+    if ($style === 'en' || $style === 'comma3') return null;
+    return rtrim(rtrim($text, '0'), '.') ?: '0';
+}
+
+// ISO date/datetime only; ambiguous formats (01/10/2026) deliberately stay text.
+function dbDateTime(?string $text): ?string {
+    $text = trim((string)$text);
+    if ($text === '') return null;
+    if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})$/', $text, $m) === 1) {
+        return sprintf('%04d-%02d-%02d 00:00:00', $m[1], $m[2], $m[3]);
+    }
+    if (preg_match('/^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$/', $text, $m) === 1) {
+        return sprintf('%04d-%02d-%02d %02d:%02d:%02d', $m[1], $m[2], $m[3], $m[4], $m[5], (int)($m[6] ?? 0));
+    }
+    return null;
+}
+
+// Header hint used when the file has no usable values (empty column).
+function dbColumnType(string $header): string {
+    $name = function_exists('mb_strtolower') ? mb_strtolower($header, 'UTF-8') : strtolower($header);
+    if (preg_match('/(harga|price|amount|nominal|biaya|cost|bayar|diskon|subtotal|total)/u', $name) === 1) return 'money';
+    if (preg_match('/(jumlah|qty|quantity|stok|stock|kuantitas|count)/u', $name) === 1) return 'bigint';
+    if (preg_match('/(tanggal|tgl|date|waktu|created|updated|selesai|dibuat)/u', $name) === 1) return 'date';
+    return 'text';
+}
+
+// Decide the SQL type from per-column counters gathered while scanning the file.
+// stats: ['n' => filled cells, 'int' => integers, 'num' => numeric, 'date' => iso datetimes]
+function dbTypeFromStats(string $hint, array $stats): string {
+    $n = (int)($stats['n'] ?? 0);
+    if ($n === 0) return 'text';
+    if ((int)$stats['date'] === $n) return 'date';
+    if ((int)$stats['num'] !== $n) return 'text';
+    if ((int)$stats['int'] === $n) return $hint === 'money' ? 'money' : 'bigint';
+    return dbNumericStyle($stats) === 'text' ? 'text' : 'money';
+}
+
+// One notation per column. Mixing notations that read differently is ambiguous -> text.
+function dbNumericStyle(array $stats): string {
+    $styles = array_diff_key($stats['style'] ?? [], ['int' => true]);
+    if (!$styles) return 'plain';
+    $dot = isset($styles['dot3']);    // 14.000
+    $comma = isset($styles['comma3']); // 14,000
+    $id = isset($styles['id']);        // 1.234,56 / 14,50
+    $en = isset($styles['en']);        // 1,234.56
+    $plain = isset($styles['plain']);  // 14.5
+    if ($id && $dot) return 'id';        // 1.234,56 + 14.000 = Indonesian money
+    if ($id || ($dot && !$comma)) {
+        if ($id && $plain) return 'text';
+        if ($id && $en) return 'text';
+        return 'id';
+    }
+    if ($comma && !$dot) {
+        if ($comma && $plain) return 'text';   // 14,000 vs 14.5 -> ambiguous
+        return 'en';
+    }
+    if ($en || $plain) {
+        if ($en && ($dot || $comma)) return 'text';
+        return 'plain';
+    }
+    return 'text';
+}
+
+function dbColumnDefinition(string $type): string {
+    return match ($type) {
+        'money' => 'DECIMAL(20,4) NULL',
+        'bigint' => 'BIGINT NULL',
+        'date' => 'DATETIME NULL',
+        default => 'LONGTEXT NULL',
+    };
+}
+
+// Value actually written for a typed column (text mode keeps the original string).
+function dbTypedValue(?string $value, string $type, string $style = 'plain'): ?string {
+    if ($value === null) return null;
+    if ($type === 'money' || $type === 'bigint') return dbNumeric($value, $style);
+    if ($type === 'date') return dbDateTime($value);
+    return $value;
+}
+
 function dbUtf8(string $value): string {
     if (preg_match('//u', $value) === 1) return $value;
     if (function_exists('mb_convert_encoding')) return mb_convert_encoding($value, 'UTF-8', 'UTF-8');
@@ -245,12 +439,15 @@ function dbSqlValue(mysqli $db, ?string $value): string {
 // Collect sheet names, headers and row counts from the parse result (or by scanning success.jsonl).
 function dbSheets(string $dir, ?array $meta, array $cfg): array {
     $sheets = [];
+    $typed = $cfg['column_types'] === 'auto';
     if (is_array($meta)) {
         foreach ($meta as $title => $headers) {
             $title = (string)$title;
             if (!is_array($headers) || !$headers) continue;
             $mapping = dbColumnMap($headers, $cfg);
-            $sheets[$title] = ['title' => $title, 'table' => dbDataTable($cfg, $title), 'map' => $mapping['map'], 'columns' => $mapping['columns'], 'rows' => 0];
+            $sheets[$title] = ['title' => $title, 'table' => dbDataTable($cfg, $title), 'map' => $mapping['map'],
+                'columns' => $mapping['columns'], 'headers' => array_values($headers), 'rows' => 0,
+                'stats' => $typed ? array_fill_keys($mapping['columns'], ['n' => 0, 'int' => 0, 'num' => 0, 'date' => 0, 'style' => []]) : []];
         }
     }
     $file = $dir . '/success.jsonl';
@@ -264,14 +461,61 @@ function dbSheets(string $dir, ?array $meta, array $cfg): array {
             if (!isset($sheets[$title])) {
                 $headers = is_array($row['headers'] ?? null) ? $row['headers'] : [];
                 $mapping = dbColumnMap($headers, $cfg);
-                $sheets[$title] = ['title' => $title, 'table' => dbDataTable($cfg, $title), 'map' => $mapping['map'], 'columns' => $mapping['columns'], 'rows' => 0];
+                $sheets[$title] = ['title' => $title, 'table' => dbDataTable($cfg, $title), 'map' => $mapping['map'],
+                    'columns' => $mapping['columns'], 'headers' => array_values($headers), 'rows' => 0,
+                    'stats' => $typed ? array_fill_keys($mapping['columns'], ['n' => 0, 'int' => 0, 'num' => 0, 'date' => 0, 'style' => []]) : []];
             }
             $sheets[$title]['rows']++;
+            if (!$typed) continue;
+            // One pass over the file decides the column types; nothing is sampled.
+            $values = is_array($row['values'] ?? null) ? $row['values'] : [];
+            foreach ($sheets[$title]['columns'] as $index => $column) {
+                $cell = $values[$index] ?? null;
+                if ($cell === null || trim((string)$cell) === '') continue;
+                $text = (string)$cell;
+                $bucket =& $sheets[$title]['stats'][$column];
+                $bucket['n']++;
+                $style = dbNumberStyle($text);
+                if ($style !== 'text') {
+                    $bucket['num']++;
+                    if ($style === 'int') $bucket['int']++;
+                    $bucket['style'][$style] = (int)($bucket['style'][$style] ?? 0) + 1;
+                } elseif (dbDateTime($text) !== null) {
+                    $bucket['date']++;
+                }
+                unset($bucket);
+            }
         }
     } finally {
         fclose($handle);
     }
+    foreach ($sheets as &$sheet) {
+        $meta = dbSheetTypes($sheet, $cfg);
+        $sheet['types'] = $meta['types'];
+        $sheet['styles'] = $meta['styles'];
+        unset($sheet['stats'], $sheet['headers']);
+    }
+    unset($sheet);
     return array_values($sheets);
+}
+
+// Final column type + numeric notation per data column, once the file has been scanned.
+function dbSheetTypes(array $sheet, array $cfg): array {
+    $meta = ['types' => [], 'styles' => []];
+    if ($cfg['column_types'] !== 'auto') {
+        foreach ($sheet['columns'] as $column) {
+            $meta['types'][$column] = 'text';
+            $meta['styles'][$column] = 'plain';
+        }
+        return $meta;
+    }
+    foreach ($sheet['columns'] as $index => $column) {
+        $stats = $sheet['stats'][$column] ?? [];
+        $hint = dbColumnType((string)($sheet['headers'][$index] ?? $column));
+        $meta['types'][$column] = dbTypeFromStats($hint, $stats);
+        $meta['styles'][$column] = dbNumericStyle($stats);
+    }
+    return $meta;
 }
 
 final class DbDataWriter {
@@ -281,7 +525,12 @@ final class DbDataWriter {
     public function __construct(private mysqli $db, private array $sheet, private int $loadId) {}
     public function push(array $values, int $rowNo): void {
         $cells = [];
-        foreach ($this->sheet['columns'] as $index => $column) $cells[] = dbSqlValue($this->db, dbValue($values[$index] ?? null));
+        foreach ($this->sheet['columns'] as $index => $column) {
+            $value = dbValue($values[$index] ?? null);
+            $type = $this->sheet['types'][$column] ?? 'text';
+            $style = $this->sheet['styles'][$column] ?? 'plain';
+            $cells[] = dbSqlValue($this->db, dbTypedValue($value, $type, $style));
+        }
         $cells[] = (string)$this->loadId;
         $cells[] = (string)$rowNo;
         $cells[] = "'" . date('Y-m-d H:i:s') . "'";
@@ -356,7 +605,9 @@ function dbSync(string $dir, array $meta, bool $force = false): array {
         $sheets = dbSheets($dir, $meta['sheets'] ?? null, $cfg);
         $db = dbConnect($cfg);
         dbEnsureBase($db, $cfg);
-        foreach ($sheets as $sheet) dbEnsureDataTable($db, $cfg, $sheet['table'], $sheet['columns']);
+        foreach ($sheets as $sheet) {
+            dbEnsureDataTable($db, $cfg, $sheet['table'], $sheet['columns'], $sheet['types'] ?? []);
+        }
 
         $db->begin_transaction();
         $loadId = dbUpsertLoad($db, $cfg, $meta, $sheets);
@@ -407,12 +658,33 @@ function dbSync(string $dir, array $meta, bool $force = false): array {
         return ['ok' => false, 'rows' => 0, 'tables' => [], 'message' => $message, 'duration_ms' => (int)round((microtime(true) - $started) * 1000)];
     } finally {
         if ($db instanceof mysqli) $db->close();
+        // Next dashboard poll should see the new state, not the cached probe.
+        @unlink(dirname(__DIR__) . '/storage/db-status.json');
     }
 }
 
 // Read-only status for the dashboard. Never exposes the password.
+// Cached for a few seconds so the dashboard poll does not open a connection every time.
 function dbStatus(): array {
     $cfg = dbConfig();
+    $cacheFile = dirname(__DIR__) . '/storage/db-status.json';
+    if ($cfg['status_cache'] > 0 && is_file($cacheFile)) {
+        $cached = json_decode((string)@file_get_contents($cacheFile), true);
+        if (is_array($cached) && (int)($cached['cached_at'] ?? 0) + $cfg['status_cache'] > time()) {
+            unset($cached['cached_at']);
+            return $cached;
+        }
+    }
+    $status = dbStatusProbe($cfg);
+    if ($cfg['status_cache'] > 0) {
+        $dir = dirname($cacheFile);
+        if (!is_dir($dir)) @mkdir($dir, 0775, true);
+        @file_put_contents($cacheFile, json_encode($status + ['cached_at' => time()], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES), LOCK_EX);
+    }
+    return $status;
+}
+
+function dbStatusProbe(array $cfg): array {
     $status = [
         'enabled' => $cfg['enabled'],
         'ready' => false,
