@@ -684,6 +684,25 @@ function dbStatus(): array {
     return $status;
 }
 
+// Explain the most likely cause instead of always blaming a stopped MySQL server.
+function dbStatusHint(Throwable $e, ?mysqli $db = null): string {
+    $errno = (int)$e->getCode();
+    if ($db instanceof mysqli && (int)$db->errno > 0) $errno = (int)$db->errno;
+    if (in_array($errno, [1044, 1045, 1049], true)) {
+        return 'Username/password atau nama database salah. Cek storage/config/db.php, lalu jalankan: php setup-db.php';
+    }
+    if (in_array($errno, [2002, 2003], true) || $errno === 0) {
+        return 'MySQL tidak dapat dihubungi. Nyalakan MySQL dari XAMPP lalu cek host/port pada storage/config/db.php.';
+    }
+    if ($errno === 2006) {
+        return 'Koneksi MySQL terputus. Coba muat ulang halaman atau periksa log MySQL.';
+    }
+    if (stripos((string)$e->getMessage(), 'SQL syntax') !== false) {
+        return 'Server MySQL tersambung, tetapi query status ditolak. Kirim pesan ini beserta versi MySQL/MariaDB Anda.';
+    }
+    return 'Cek host/port/user/password pada storage/config/db.php, dan pastikan database sudah dibuat (php setup-db.php).';
+}
+
 function dbStatusProbe(array $cfg): array {
     $status = [
         'enabled' => $cfg['enabled'],
@@ -711,6 +730,7 @@ function dbStatusProbe(array $cfg): array {
         $status['hint'] = 'Aktifkan extension=mysqli pada php.ini XAMPP lalu restart Apache.';
         return $status;
     }
+    $db = null;
     try {
         $db = dbConnect($cfg);
         $status['connected'] = true;
@@ -720,19 +740,20 @@ function dbStatusProbe(array $cfg): array {
             $status['hint'] = 'Tabel dibuat otomatis saat upload pertama, atau jalankan: php setup-db.php';
             return $status;
         }
-        $row = dbFetchAll(dbQuery($db, 'SELECT COUNT(*) AS loads, COALESCE(SUM(`success`),0) AS rows FROM ' . dbQuote($loads)))[0] ?? [];
-        $status['loads'] = (int)($row['loads'] ?? 0);
-        $status['rows'] = (int)($row['rows'] ?? 0);
-        $tables = dbFetchAll(dbQuery($db, 'SELECT COUNT(*) AS c FROM information_schema.TABLES WHERE TABLE_SCHEMA = '
+        // Alias must avoid reserved words: ROWS is reserved since MariaDB 10.4 / MySQL 8.
+        $row = dbFetchAll(dbQuery($db, 'SELECT COUNT(*) AS load_count, COALESCE(SUM(`success`),0) AS row_count FROM ' . dbQuote($loads)))[0] ?? [];
+        $status['loads'] = (int)($row['load_count'] ?? 0);
+        $status['rows'] = (int)($row['row_count'] ?? 0);
+        $tables = dbFetchAll(dbQuery($db, 'SELECT COUNT(*) AS table_count FROM information_schema.TABLES WHERE TABLE_SCHEMA = '
             . dbSqlValue($db, $cfg['database']) . ' AND TABLE_NAME LIKE ' . dbSqlValue($db, $cfg['table_prefix'] . 'data\_%')));
-        $status['tables'] = (int)($tables[0]['c'] ?? 0);
+        $status['tables'] = (int)($tables[0]['table_count'] ?? 0);
         $status['ready'] = true;
         $status['message'] = sprintf('MySQL siap: %s@%s:%d/%s.', $cfg['username'], $cfg['host'], $cfg['port'], $cfg['database']);
         $db->close();
         return $status;
     } catch (Throwable $e) {
         $status['message'] = 'MySQL belum tersambung: ' . dbSafeError($e);
-        $status['hint'] = 'Nyalakan MySQL dari XAMPP lalu cek host/port/user/password pada storage/config/db.php.';
+        $status['hint'] = dbStatusHint($e, $db);
         return $status;
     }
 }
