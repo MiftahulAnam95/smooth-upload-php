@@ -3,6 +3,7 @@
 declare(strict_types=1);
 date_default_timezone_set('Asia/Jakarta');
 require_once __DIR__.'/parse_helper.php';
+require_once __DIR__.'/db_sync.php';
 const MAX_BYTES = 100 * 1024 * 1024;
 const EXTENSIONS = ['xlsx','xls','csv','txt','pdf','docx','doc','zip','png','jpg','jpeg','webp','json'];
 $base = dirname(__DIR__) . '/storage'; $uploads = $base . '/uploads'; $logs = $base . '/logs'; $log = $logs . '/upload_log.txt';
@@ -34,7 +35,21 @@ function tailLog(string $path, int $limit): string {
 }
 foreach ([$uploads,$logs] as $dir) if (!is_dir($dir) && !@mkdir($dir,0750,true) && !is_dir($dir)) respond(500,['ok'=>false,'message'=>'Storage tidak tersedia.']);
 $action = $_GET['action'] ?? ''; $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
-if ($action === 'health' && $method === 'GET') respond(200,['ok'=>true,'excel'=>excelStatus()]);
+if ($action === 'health' && $method === 'GET') respond(200,['ok'=>true,'excel'=>excelStatus(),'db'=>dbStatus()]);
+if ($action === 'db-status' && $method === 'GET') respond(200,['ok'=>true,'db'=>dbStatus()]);
+if ($action === 'db-sync' && $method === 'POST') {
+    $raw = file_get_contents('php://input',false,null,0,512); $data = json_decode($raw ?: '',true);
+    if (!is_array($data) || !is_string($data['id'] ?? null) || !validId($data['id'])) respond(400,['ok'=>false,'message'=>'Upload ID tidak valid.']);
+    $attempt = $data['attempt'] ?? null;
+    if (!is_string($attempt) || !preg_match('/^[a-f0-9]{16}$/D',$attempt)) respond(400,['ok'=>false,'message'=>'Attempt parsing tidak valid.']);
+    $dir = $base.'/results/'.$data['id'].'/'.$attempt;
+    $summary = is_file($dir.'/summary.json') ? json_decode((string)file_get_contents($dir.'/summary.json'),true) : null;
+    if (!is_array($summary)) respond(404,['ok'=>false,'message'=>'Hasil parsing belum tersedia untuk disinkronkan.']);
+    $info = attemptMeta($dir, $summary, $log);
+    if (!is_file($dir.'/meta.json')) @file_put_contents($dir.'/meta.json', json_encode($info, JSON_INVALID_UTF8_SUBSTITUTE|JSON_UNESCAPED_UNICODE), LOCK_EX);
+    $result = dbSync($dir, $info, true);
+    respond($result['ok'] === false ? 503 : 200, ['ok'=>$result['ok'] !== false, 'sync'=>$result, 'db'=>dbStatus()]);
+}
 if ($action === 'results' && $method === 'GET') {
     $id=$_GET['id']??'';$attempt=$_GET['attempt']??'';$kind=$_GET['kind']??'';
     if (!is_string($id)||!validId($id)||!is_string($attempt)||!preg_match('/^[a-f0-9]{16}$/D',$attempt)||!in_array($kind,['success','failed'],true)) respond(400,['ok'=>false,'message'=>'Parameter hasil tidak valid.']);

@@ -40,7 +40,7 @@ function updateSummary(){
  $('overall').style.width=pct+'%';$('overall').parentElement.setAttribute('aria-valuenow',pct);$('overallText').textContent=pct+'% transfer';
  const results=queue.map(x=>x.parse).filter(Boolean); for(const key of ['total','success','failed']) $('row'+key).textContent=results.reduce((n,x)=>n+x[key],0).toLocaleString('id-ID');
  $('status').textContent=running?'Upload berjalan. File diproses satu per satu.':queue.length?`${good} berhasil · ${bad} gagal · ${pending} menunggu`:'Belum ada file yang dipilih.';
- $('start').disabled=running||!pending;$('retry').disabled=running||!queue.some(x=>(x.state==='failed'||(x.state==='parsefailed'&&x.parse?.complete===false))&&!x.invalid);$('clear').disabled=running||!queue.length;
+ $('start').disabled=running||!pending;$('resync').disabled=running||!queue.some(x=>x.result?.attempt&&x.parse?.complete!==false);$('retry').disabled=running||!queue.some(x=>(x.state==='failed'||(x.state==='parsefailed'&&x.parse?.complete===false))&&!x.invalid);$('clear').disabled=running||!queue.length;
 }
 function setItem(item,state,progress,note){Object.assign(item,{state,progress,note});updateRow(item);updateSummary();}
 async function reportClientRejection(item){try{const response=await fetch('api.php?action=reject',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id,name:item.file.name,size:item.file.size,reason:item.note})});if(!response.ok)throw Error();}catch{item.note+=' · gagal mencatat log penolakan';updateRow(item);}finally{refreshLog();}}
@@ -67,7 +67,7 @@ function upload(item){return new Promise(resolve=>{
  xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.min(100,Math.round(e.loaded/e.total*100));setItem(item,p===100?'saving':'uploading',p,p===100?'File terkirim; menunggu server':'Mengirim file ke server');}};
  xhr.upload.onload=()=>setItem(item,'saving',100,'File terkirim; menunggu penyimpanan dan parsing');
  xhr.onprogress=()=>consume();
- xhr.onload=()=>{consume(true);if(!protocolError&&xhr.status>=200&&xhr.status<300&&final?.ok===true){item.parse=final.parse;item.result=final.parse?.attempt?final.parse:null;const p=item.parse;const state=p?.status==='PARTIAL'?'partial':['FAILED','EMPTY'].includes(p?.status)?'parsefailed':'success';paintParsing(item,'done');setItem(item,state,100,p?.status==='SKIPPED'?'File tersimpan · Parsing dilewati':p?`File tersimpan · ${p.status} · ${p.total} row · ${p.success} sukses · ${p.failed} gagal${p.reason?' · '+p.reason:''}`:final.message);}
+ xhr.onload=()=>{consume(true);if(!protocolError&&xhr.status>=200&&xhr.status<300&&final?.ok===true){item.parse=final.parse;item.result=final.parse?.attempt?final.parse:null;const p=item.parse;const state=p?.status==='PARTIAL'?'partial':['FAILED','EMPTY'].includes(p?.status)?'parsefailed':'success';paintParsing(item,'done');const dbNote=dbNoteText(p?.db);setItem(item,state,100,(p?.status==='SKIPPED'?'File tersimpan · Parsing dilewati':p?`File tersimpan · ${p.status} · ${p.total} row · ${p.success} sukses · ${p.failed} gagal${p.reason?' · '+p.reason:''}`:final.message)+(dbNote?' · '+dbNote:''));}
  else{setItem(item,'failed',item.progress,final?.message||(stored?'File tersimpan; hasil parsing belum terkonfirmasi.':'HTTP '+xhr.status+': respons server tidak valid'));}resolve();};
  xhr.onerror=()=>{setItem(item,'failed',item.progress,'Koneksi terputus; status server belum pasti. Ulangi untuk konfirmasi.');resolve();};
  xhr.ontimeout=()=>{setItem(item,'failed',item.progress,'Timeout; status server belum pasti. Ulangi untuk konfirmasi.');resolve();};
@@ -134,12 +134,45 @@ $('choose').onclick=e=>{e.stopPropagation();$('files').click();};$('drop').oncli
 $('files').onchange=e=>{addFiles(e.target.files);e.target.value='';};
 for(const event of ['dragenter','dragover'])$('drop').addEventListener(event,e=>{e.preventDefault();$('drop').classList.add('drag');});for(const event of ['dragleave','drop'])$('drop').addEventListener(event,e=>{e.preventDefault();$('drop').classList.remove('drag');});$('drop').addEventListener('drop',e=>addFiles(e.dataTransfer.files));
 $('start').onclick=start;$('retry').onclick=()=>{for(const item of queue)if((item.state==='failed'||(item.state==='parsefailed'&&item.parse?.complete===false))&&!item.invalid)setItem(item,'queued',0,'Menunggu retry');start();};
+$('resync').onclick=async()=>{if(running)return;const items=queue.filter(x=>x.result?.attempt&&x.parse?.complete!==false);if(!items.length)return;const button=$('resync');button.disabled=true;const label=button.textContent;let ok=0;for(const item of items){button.textContent=`Sinkron ${queue.indexOf(item)+1}/${items.length}…`;if(await resyncItem(item))ok++;}button.textContent=label;await refreshDbHealth();$('status').textContent=ok===items.length?`Sinkron MySQL selesai untuk ${ok} file.`:`Sinkron MySQL: ${ok} dari ${items.length} file berhasil.`;updateSummary();};
 $('clear').onclick=()=>{if(running)return;queue.length=0;resultPage=1;syncResultFiles();loadResults();$('parseBar').style.width='0%';$('parseBar').className='progress-bar bg-success';$('parseBar').parentElement.setAttribute('aria-valuenow',0);$('parseText').textContent='0%';$('parseDetail').textContent='Menunggu upload file.';for(const e of $('stages').children)e.classList.remove('active','done','stage-error');$('rows').innerHTML='<tr><td colspan="5" class="text-center text-secondary py-4">Belum ada file.</td></tr>';updateSummary();};$('refresh').onclick=refreshLog;
-refreshLog();setInterval(refreshLog,5000);
+refreshLog();setInterval(refreshLog,5000);setInterval(refreshDbHealth,5000);
 
+function dbNoteText(db){
+  if(!db) return '';
+  if(db.skipped) return 'MySQL: '+db.message;
+  if(db.ok===true) return `MySQL: ${Number(db.rows||0).toLocaleString('id-ID')} row tersimpan${db.tables?.length?' ke '+db.tables.join(', '):''}`;
+  if(db.ok===false) return 'MySQL: '+db.message;
+  return '';
+}
+function paintDbHealth(db){
+  const el=$('dbHealth'); if(!el||!db) return;
+  if(!db.enabled){el.className='alert alert-secondary small py-2';el.textContent='MySQL sync dimatikan · '+db.message+' '+(db.hint||'');return;}
+  el.className='alert small py-2 '+(db.ready?'alert-success':db.connected?'alert-warning':'alert-danger');
+  el.textContent=db.ready
+    ? `MySQL siap · ${db.rows.toLocaleString('id-ID')} row · ${db.loads.toLocaleString('id-ID')} upload · ${db.tables} tabel · ${db.username}@${db.host}:${db.port}/${db.database}`
+    : `${db.message||'MySQL belum siap.'}${db.hint?' · '+db.hint:''}`;
+}
+async function refreshDbHealth(){
+  try{const r=await fetch('api.php?action=db-status',{cache:'no-store'});const d=await r.json();if(d.ok)paintDbHealth(d.db);}catch{}
+}
+async function resyncItem(item){
+  if(!item.result?.attempt) return false;
+  try{
+    const r=await fetch('api.php?action=db-sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:item.id,attempt:item.result.attempt})});
+    const d=await r.json();
+    if(!d.ok){item.note='MySQL: '+(d.sync?.message||d.message||'HTTP '+r.status);updateRow(item);return false;}
+    item.parse={...item.parse,db:d.sync};
+    const dbNote=dbNoteText(d.sync);
+    // Replace the MySQL part only; keep the parsing part of the note intact.
+    const mysql=/ · MySQL: [^]*$/.exec(item.note);
+    item.note=(mysql?item.note.slice(0,mysql.index):item.note)+(dbNote?' · '+dbNote:'');
+    updateRow(item);return d.sync?.ok===true;
+  }catch(e){item.note='MySQL: '+e.message;updateRow(item);return false;}
+}
 async function checkExcelHealth(){
  const el=$('excelHealth');
- try { const r=await fetch('api.php?action=health',{cache:'no-store'}); if(!r.ok) throw Error(); const d=await r.json(); const e=d.excel; el.className='alert small py-2 '+(e.ready?'alert-success':'alert-warning'); el.textContent=(e.ready?'Excel siap · ':'Excel belum siap · ')+e.message+(e.ready?'':' CSV tetap dapat diproses.'); }
- catch {el.className='alert alert-warning small py-2';el.textContent='Status PHP tidak dapat diperiksa. Pastikan aplikasi dijalankan melalui server PHP.';}
+ try { const r=await fetch('api.php?action=health',{cache:'no-store'}); if(!r.ok) throw Error(); const d=await r.json(); const e=d.excel; el.className='alert small py-2 '+(e.ready?'alert-success':'alert-warning'); el.textContent=(e.ready?'Excel siap · ':'Excel belum siap · ')+e.message+(e.ready?'':' CSV tetap dapat diproses.'); if(d.db) paintDbHealth(d.db); }
+ catch {el.className='alert alert-warning small py-2';el.textContent='Status PHP tidak dapat diperiksa. Pastikan aplikasi dijalankan melalui server PHP.';refreshDbHealth();}
 }
 checkExcelHealth();
