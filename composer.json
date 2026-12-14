@@ -1,0 +1,12 @@
+{
+  "name": "local/smooth-upload-php",
+  "description": "PHP upload and row parsing without a database",
+  "type": "project",
+  "require": {
+    "php": "^8.2",
+    "phpoffice/phpspreadsheet": "^5.12"
+  },
+  "config": {"sort-packages": true,
+    "vendor-dir": "vendor"},
+  "prefer-stable": true
+}
