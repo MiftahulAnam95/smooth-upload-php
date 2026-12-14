@@ -1,3 +1,41 @@
+# V7 — Simpan hasil parsing ke MySQL (XAMPP)
+
+Setiap kali parsing XLSX/CSV selesai, row **sukses** disinkronkan ke database MySQL lokal. Default-nya memakai MySQL XAMPP (`127.0.0.1:3306`, user `root` tanpa password, database `smooth_upload`). Sinkronisasi bersifat *best effort*: kalau MySQL mati, upload dan parsing tetap berjalan, statusnya ditampilkan di dashboard dan dicatat di log (`DB_SYNC_FAILED`).
+
+## 1. Persiapan di XAMPP
+1. Buka XAMPP Control Panel, **Start** Apache dan **MySQL**.
+2. Pastikan ekstensi `mysqli` aktif di `php.ini` (default XAMPP sudah aktif). Jika memakai server bawaan PHP: `php -m | findstr mysqli`.
+3. (Opsional) Salin `db.example.php` menjadi `storage/config/db.php` lalu sesuaikan host/port/user/password/database. File ini di-ignore Git agar kredensial tidak ikut ter-commit.
+4. Uji koneksi dan siapkan tabel: `php setup-db.php` (XAMPP Windows: `C:\xampp\php\php.exe setup-db.php`). Database dan tabel dibuat otomatis jika belum ada.
+
+## 2. Skema yang dibuat otomatis
+- `su_loads` — satu baris per upload/attempt: upload ID, attempt, nama file, ukuran, status parsing, jumlah row, dan daftar tabel data.
+- `su_data_<worksheet>` — satu tabel per worksheet. Header asli XLSX/CSV menjadi nama kolom (di-slug: huruf kecil, spasi/simbol menjadi `_`, duplikat diberi akhiran `_2`, kolom kosong menjadi `col_N`), plus kolom `id`, `load_id`, `row_no`, `created_at`. Semua nilai disimpan sebagai teks (`LONGTEXT`) agar isi asli tidak berubah.
+
+Contoh query verifikasi:
+```sql
+SELECT * FROM smooth_upload.su_loads ORDER BY id DESC LIMIT 5;
+SELECT * FROM smooth_upload.su_data_orders ORDER BY id DESC LIMIT 20; -- sesuai nama worksheet
+```
+Sinkronisasi idempoten: mengulang upload/sinkron dengan `upload_id` + `attempt` yang sama akan mengganti row lama, bukan menduplikasi.
+
+## 3. Di dashboard
+- Badge **MySQL** di atas area upload menampilkan status koneksi, jumlah row, upload, dan tabel.
+- Kolom *Keterangan* pada antrean menampilkan hasil sinkronisasi per file (`MySQL: 7.424 row tersimpan ke su_data_orders`).
+- Tombol **Sinkron ulang ke MySQL** mengirim ulang hasil parsing file pada sesi halaman (berguna setelah MySQL baru dinyalakan atau koneksi sebelumnya gagal).
+
+## 4. Konfigurasi lewat environment (opsional)
+`UPLOAD_DB_ENABLED`, `UPLOAD_DB_HOST`, `UPLOAD_DB_PORT`, `UPLOAD_DB_DATABASE`, `UPLOAD_DB_USERNAME`, `UPLOAD_DB_PASSWORD`, `UPLOAD_DB_CHARSET`, `UPLOAD_DB_TABLE_PREFIX`, `UPLOAD_DB_CREATE_DATABASE`, `UPLOAD_DB_TIMEOUT`, `UPLOAD_DB_COLUMN_LIMIT`. Environment menimpa `storage/config/db.php`.
+
+## 5. Catatan
+- Endpoint baru: `GET api.php?action=db-status`, `POST api.php?action=db-sync` (`{id, attempt}`). Endpoint lama tidak berubah.
+- Row gagal validasi tidak masuk tabel data; detailnya tetap di `storage/results/.../failed.jsonl` dan tampilan Gagal.
+- Batas kolom per tabel data default 200 (`column_limit`); kolom selebihnya diabaikan. Query insert dibatasi ±512 KB per statement agar aman untuk `max_allowed_packet` default.
+- Angka dan tanggal disimpan sebagai teks asli dari file agar tidak ada perubahan format; lakukan cast di SQL bila perlu (`CAST(harga AS DECIMAL(15,2))`).
+- Sebelum production, tetap wajib menambahkan autentikasi/otorisasi (termasuk endpoint `db-status`/`db-sync`), HTTPS, dan user MySQL khusus aplikasi (jangan `root` tanpa password).
+
+---
+
 # V5 — PhpSpreadsheet setup
 
 **PHP 8.2+ dan Composer diperlukan untuk XLSX.** Paket ini memuat konfigurasi dan installer, bukan folder vendor; download dependency memerlukan koneksi internet saat instalasi. Tidak ada database atau Python.

@@ -1,0 +1,6 @@
+# Runtime data and local credentials (keep the folder, not the files)
+storage/config/db.php
+storage/uploads/*
+!storage/uploads/.gitkeep
+storage/results/
+storage/logs/
